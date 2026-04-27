@@ -98,7 +98,7 @@ class EarlyStopping:
 class Trainer:
     """模型训练器"""
     
-    def __init__(self, config, train_loader, val_loader, model, device):
+    def __init__(self, config, train_loader, val_loader, model, device, class_names=None):
         """
         初始化训练器
         
@@ -108,12 +108,14 @@ class Trainer:
             val_loader: 验证数据加载器
             model: 模型
             device: 设备
+            class_names: 类别名称列表
         """
         self.config = config
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.model = model
         self.device = device
+        self.class_names = class_names if class_names is not None else getattr(config, 'CLASSES', None)
         
         # 创建保存目录
         os.makedirs(config.SAVE_DIR, exist_ok=True)
@@ -265,7 +267,7 @@ class Trainer:
         
         return val_loss, val_acc
     
-    def save_checkpoint(self, epoch, val_acc, is_best=False):
+    def save_checkpoint(self, epoch, val_acc, is_best=False, class_names=None):
         """
         保存模型检查点
         
@@ -273,16 +275,19 @@ class Trainer:
             epoch: 当前epoch
             val_acc: 验证准确率
             is_best: 是否是最佳模型
+            class_names: 类别名称列表
         """
         checkpoint = {
             'epoch': epoch,
             'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'scheduler_state_dict': self.scheduler.state_dict(),
+            'scheduler_type': type(self.scheduler).__name__,
             'val_acc': val_acc,
             'best_val_acc': self.best_val_acc,
             'history': self.history,
-            'config': self.config
+            'config': self.config,
+            'class_names': class_names if class_names is not None else getattr(self.config, 'CLASSES', None)
         }
         
         # 保存最新模型
@@ -308,10 +313,31 @@ class Trainer:
         
         self.model.load_state_dict(checkpoint['model_state_dict'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        
+        # 检查scheduler类型是否一致
+        current_scheduler_type = type(self.scheduler).__name__
+        saved_scheduler_type = checkpoint.get('scheduler_type', None)
+        
+        if saved_scheduler_type is not None and saved_scheduler_type != current_scheduler_type:
+            print(f"警告: 保存的scheduler类型 '{saved_scheduler_type}' 与当前配置的scheduler类型 '{current_scheduler_type}' 不一致")
+            print("将按新配置重新生成scheduler，不加载保存的scheduler状态")
+            # 不加载scheduler状态，使用新配置的scheduler
+        else:
+            # 类型一致，加载scheduler状态
+            try:
+                self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+            except Exception as e:
+                print(f"加载scheduler状态时出错: {e}")
+                print("将使用新配置的scheduler")
+        
         self.current_epoch = checkpoint['epoch']
         self.best_val_acc = checkpoint['best_val_acc']
         self.history = checkpoint['history']
+        
+        # 打印保存的类别名称
+        saved_class_names = checkpoint.get('class_names', None)
+        if saved_class_names is not None:
+            print(f"检查点中保存的类别名称: {saved_class_names}")
         
         print(f"已加载检查点，当前epoch: {self.current_epoch}，最佳验证准确率: {self.best_val_acc:.2f}%")
     
@@ -419,7 +445,7 @@ class Trainer:
                 print(f"新的最佳验证准确率: {self.best_val_acc:.2f}%")
             
             # 保存检查点
-            self.save_checkpoint(epoch, val_acc, is_best)
+            self.save_checkpoint(epoch, val_acc, is_best, class_names=self.class_names)
             
             # 检查早停
             if self.early_stopping(val_acc):
@@ -526,13 +552,18 @@ def main():
     print(f"模型参数数量: {sum(p.numel() for p in model.parameters()):,}")
     print(f"可训练参数数量: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
     
+    # 获取类别名称
+    class_names = train_dataset.get_class_names()
+    print(f"训练数据类别名称: {class_names}")
+    
     # 创建训练器
     trainer = Trainer(
         config=Config,
         train_loader=train_loader,
         val_loader=val_loader,
         model=model,
-        device=device
+        device=device,
+        class_names=class_names
     )
     
     # 开始训练

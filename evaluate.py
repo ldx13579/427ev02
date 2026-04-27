@@ -162,13 +162,14 @@ class ModelEvaluator:
         print(metrics['confusion_matrix'])
         print("=" * 50)
     
-    def plot_confusion_matrix(self, save_path=None, normalize=True):
+    def plot_confusion_matrix(self, save_path=None, normalize=True, show_plot=False):
         """
         绘制混淆矩阵
         
         Args:
             save_path: 保存路径
             normalize: 是否归一化
+            show_plot: 是否显示弹窗（默认False，禁止弹窗）
         """
         cm = confusion_matrix(self.all_labels, self.all_preds)
         
@@ -197,7 +198,9 @@ class ModelEvaluator:
         if save_path:
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
             print(f"混淆矩阵已保存到: {save_path}")
-        else:
+        
+        # 只有当 show_plot 为 True 时才显示弹窗
+        if show_plot:
             plt.show()
         
         plt.close()
@@ -232,13 +235,9 @@ class ModelEvaluator:
             json.dump(metrics_serializable, f, ensure_ascii=False, indent=4)
         print(f"评估指标已保存到: {metrics_path}")
         
-        # 保存混淆矩阵图片
+        # 只保存一次归一化版本的混淆矩阵
         cm_path = os.path.join(save_dir, 'confusion_matrix.png')
-        self.plot_confusion_matrix(save_path=cm_path, normalize=True)
-        
-        # 保存归一化的混淆矩阵
-        cm_path_norm = os.path.join(save_dir, 'confusion_matrix_normalized.png')
-        self.plot_confusion_matrix(save_path=cm_path_norm, normalize=True)
+        self.plot_confusion_matrix(save_path=cm_path, normalize=True, show_plot=False)
         
         # 保存预测结果
         results_path = os.path.join(save_dir, 'prediction_results.npz')
@@ -259,7 +258,7 @@ def load_model(checkpoint_path, device):
         device: 设备
     
     Returns:
-        模型和配置
+        模型、配置和类别名称
     """
     print(f"加载模型检查点: {checkpoint_path}")
     
@@ -271,13 +270,26 @@ def load_model(checkpoint_path, device):
     else:
         config = Config
     
+    # 优先使用检查点中保存的类别名称
+    class_names = checkpoint.get('class_names', None)
+    
+    if class_names is None:
+        # 如果检查点中没有保存类别名称，则使用配置中的类别
+        if hasattr(config, 'CLASSES'):
+            class_names = config.CLASSES
+        else:
+            class_names = ['建筑物', '农田', '水体', '林地', '草地', '道路', '裸地']
+        print(f"警告: 检查点中未保存类别名称，使用默认类别: {class_names}")
+    else:
+        print(f"从检查点加载类别名称: {class_names}")
+    
     # 构建模型
     model = build_model(
-        num_classes=config.NUM_CLASSES,
+        num_classes=len(class_names),
         pretrained=False,
         freeze_backbone=False,
-        dropout_rate=config.DROPOUT_RATE,
-        num_channels=config.NUM_CHANNELS
+        dropout_rate=config.DROPOUT_RATE if hasattr(config, 'DROPOUT_RATE') else 0.5,
+        num_channels=config.NUM_CHANNELS if hasattr(config, 'NUM_CHANNELS') else 3
     )
     
     # 加载权重
@@ -287,7 +299,7 @@ def load_model(checkpoint_path, device):
     
     print(f"模型加载成功！最佳验证准确率: {checkpoint.get('best_val_acc', 'N/A')}")
     
-    return model, config
+    return model, config, class_names
 
 def main():
     """主函数"""
@@ -307,8 +319,8 @@ def main():
         device = torch.device('cpu')
         print("使用CPU")
     
-    # 加载模型
-    model, config = load_model(args.checkpoint, device)
+    # 加载模型（优先使用检查点中保存的类别名称）
+    model, config, class_names_from_checkpoint = load_model(args.checkpoint, device)
     
     # 设置测试数据目录
     if args.test_dir is None:
@@ -329,7 +341,7 @@ def main():
     print(f"\n准备测试数据: {test_dir}")
     
     test_transform = get_transform(
-        image_size=config.IMAGE_SIZE,
+        image_size=config.IMAGE_SIZE if hasattr(config, 'IMAGE_SIZE') else 224,
         is_train=False,
         use_augmentation=False,
         use_albumentations=False
@@ -339,7 +351,7 @@ def main():
         root_dir=test_dir,
         transform=test_transform,
         is_train=False,
-        num_channels=config.NUM_CHANNELS
+        num_channels=config.NUM_CHANNELS if hasattr(config, 'NUM_CHANNELS') else 3
     )
     
     test_loader = get_data_loader(
@@ -350,9 +362,9 @@ def main():
         pin_memory=True
     )
     
-    # 获取类别名称
-    class_names = test_dataset.get_class_names()
-    print(f"类别列表: {class_names}")
+    # 优先使用从检查点加载的类别名称
+    class_names = class_names_from_checkpoint
+    print(f"使用的类别名称: {class_names}")
     
     # 创建评估器
     evaluator = ModelEvaluator(

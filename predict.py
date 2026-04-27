@@ -188,11 +188,18 @@ def load_model(checkpoint_path, device):
     else:
         config = Config
     
-    # 获取类别名称
-    if hasattr(config, 'CLASSES'):
-        class_names = config.CLASSES
+    # 优先使用检查点中保存的类别名称
+    class_names = checkpoint.get('class_names', None)
+    
+    if class_names is None:
+        # 如果检查点中没有保存类别名称，则使用配置中的类别
+        if hasattr(config, 'CLASSES'):
+            class_names = config.CLASSES
+        else:
+            class_names = ['建筑物', '农田', '水体', '林地', '草地', '道路', '裸地']
+        print(f"警告: 检查点中未保存类别名称，使用默认类别: {class_names}")
     else:
-        class_names = ['建筑物', '农田', '水体', '林地', '草地', '道路', '裸地']
+        print(f"从检查点加载类别名称: {class_names}")
     
     # 构建模型
     model = build_model(
@@ -209,7 +216,6 @@ def load_model(checkpoint_path, device):
     model.eval()
     
     print(f"模型加载成功！")
-    print(f"类别列表: {class_names}")
     
     return model, config, class_names
 
