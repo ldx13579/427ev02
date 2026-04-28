@@ -262,13 +262,44 @@ def train_model(
     
     # 优化器
     if hasattr(model, 'get_param_groups'):
+        # 动态模型有特殊的参数分组
         param_groups = model.get_param_groups(
             lr_backbone=getattr(config, 'LR_BACKBONE', 1e-5),
             lr_classifier=getattr(config, 'LR_CLASSIFIER', 1e-4),
             lr_dynamic=getattr(config, 'LR_DYNAMIC', 1e-4)
         )
     else:
-        param_groups = model.parameters()
+        # 普通模型：手动分离骨干网络和分类头参数，包成列表
+        backbone_params = []
+        classifier_params = []
+        
+        for name, param in model.named_parameters():
+            if 'classifier' in name or 'fc' in name:
+                classifier_params.append(param)
+            else:
+                backbone_params.append(param)
+        
+        # 创建参数组列表，确保调度器能正确获取学习率
+        param_groups = []
+        
+        if backbone_params:
+            param_groups.append({
+                'params': backbone_params,
+                'lr': getattr(config, 'LR_BACKBONE', config.LEARNING_RATE * 0.1)
+            })
+        
+        if classifier_params:
+            param_groups.append({
+                'params': classifier_params,
+                'lr': getattr(config, 'LR_CLASSIFIER', config.LEARNING_RATE)
+            })
+        
+        # 如果没有找到明显的分组，使用全部参数
+        if not param_groups:
+            param_groups = [{'params': list(model.parameters()), 'lr': config.LEARNING_RATE}]
+        
+        if verbose:
+            print(f"普通模型参数分组: 骨干网络 {len(backbone_params)} 个参数组, 分类头 {len(classifier_params)} 个参数组")
     
     optimizer = optim.AdamW(
         param_groups,

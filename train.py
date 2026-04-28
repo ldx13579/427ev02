@@ -311,35 +311,78 @@ class Trainer:
         """
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
         
-        self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        # 加载模型权重（失败只记警告，不中断）
+        try:
+            self.model.load_state_dict(checkpoint['model_state_dict'])
+            print("模型权重加载成功")
+        except Exception as e:
+            print(f"警告: 加载模型权重时出错: {e}")
+            print("将继续使用当前模型初始化权重")
+        
+        # 加载优化器状态（失败只记警告，不中断）
+        try:
+            self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+            print("优化器状态加载成功")
+        except Exception as e:
+            print(f"警告: 加载优化器状态时出错: {e}")
+            print("将继续使用当前优化器初始化状态")
         
         # 检查scheduler类型是否一致
         current_scheduler_type = type(self.scheduler).__name__
         saved_scheduler_type = checkpoint.get('scheduler_type', None)
+        scheduler_loaded = False
         
         if saved_scheduler_type is not None and saved_scheduler_type != current_scheduler_type:
             print(f"警告: 保存的scheduler类型 '{saved_scheduler_type}' 与当前配置的scheduler类型 '{current_scheduler_type}' 不一致")
             print("将按新配置重新生成scheduler，不加载保存的scheduler状态")
-            # 不加载scheduler状态，使用新配置的scheduler
         else:
-            # 类型一致，加载scheduler状态
+            # 类型一致，尝试加载scheduler状态
             try:
-                self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+                if 'scheduler_state_dict' in checkpoint:
+                    self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+                    scheduler_loaded = True
+                    print("学习率调度器状态加载成功")
+                else:
+                    print("警告: 检查点中未找到scheduler状态")
             except Exception as e:
-                print(f"加载scheduler状态时出错: {e}")
-                print("将使用新配置的scheduler")
+                print(f"警告: 加载scheduler状态时出错: {e}")
+                print("将继续使用当前新实例的scheduler，不影响训练恢复")
         
-        self.current_epoch = checkpoint['epoch']
-        self.best_val_acc = checkpoint['best_val_acc']
-        self.history = checkpoint['history']
+        # 加载其他状态（尽量加载，失败使用默认值）
+        try:
+            self.current_epoch = checkpoint['epoch'] + 1  # 从下一个epoch开始
+        except Exception as e:
+            print(f"警告: 加载epoch信息时出错: {e}，使用默认值 0")
+            self.current_epoch = 0
+        
+        try:
+            self.best_val_acc = checkpoint['best_val_acc']
+        except Exception as e:
+            print(f"警告: 加载最佳验证准确率时出错: {e}，使用默认值 0.0")
+            self.best_val_acc = 0.0
+        
+        try:
+            self.history = checkpoint['history']
+        except Exception as e:
+            print(f"警告: 加载训练历史时出错: {e}，使用空历史")
+            self.history = {
+                'train_loss': [], 'train_acc': [],
+                'val_loss': [], 'val_acc': [],
+                'learning_rate': []
+            }
         
         # 打印保存的类别名称
         saved_class_names = checkpoint.get('class_names', None)
         if saved_class_names is not None:
             print(f"检查点中保存的类别名称: {saved_class_names}")
         
-        print(f"已加载检查点，当前epoch: {self.current_epoch}，最佳验证准确率: {self.best_val_acc:.2f}%")
+        print(f"\n检查点加载完成")
+        print(f"当前epoch: {self.current_epoch}")
+        print(f"最佳验证准确率: {self.best_val_acc:.2f}%")
+        if scheduler_loaded:
+            print("学习率调度器状态已恢复")
+        else:
+            print("学习率调度器使用新配置（未恢复历史状态）")
     
     def save_training_history(self):
         """保存训练历史到CSV文件"""
