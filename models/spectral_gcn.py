@@ -247,6 +247,8 @@ class GraphConvolutionLayer(nn.Module):
         x: torch.Tensor,
         edge_index: torch.Tensor,
         edge_attr: Optional[torch.Tensor] = None,
+        normalized_laplacian: Optional[torch.Tensor] = None,
+        adjacency: Optional[torch.Tensor] = None,
         **kwargs
     ) -> torch.Tensor:
         """
@@ -254,23 +256,23 @@ class GraphConvolutionLayer(nn.Module):
         
         Args:
             x: 节点特征 [N, in_channels]
-            edge_index: 边索引 [2, E]
-            edge_attr: 边属性 [E, ...]（可选）
+            edge_index: 边索引 [2, E]（PyG卷积使用）
+            edge_attr: 边属性 [E, ...]（可选，PyG卷积使用）
+            normalized_laplacian: 预计算的归一化拉普拉斯矩阵 [N, N]（仅spectral卷积）
+            adjacency: 预计算的邻接矩阵 [N, N]（仅spectral卷积，会自动计算拉普拉斯）
         
         Returns:
             out: 输出特征 [N, out_channels]
         """
         if self.conv_type == 'spectral':
-            # 自定义谱卷积需要邻接矩阵
-            # 这里简化处理，使用GCN作为替代
-            N = x.size(0)
-            # 从edge_index构建邻接矩阵
-            adjacency = torch.zeros(N, N, device=x.device)
-            adjacency[edge_index[0], edge_index[1]] = 1.0
-            if edge_attr is not None:
-                adjacency[edge_index[0], edge_index[1]] = edge_attr
-            
-            out = self.conv(x, adjacency=adjacency)
+            # 自定义谱卷积需要预计算的拉普拉斯矩阵或邻接矩阵
+            # 不再从edge_index动态构建稠密邻接矩阵（避免内存爆炸）
+            if normalized_laplacian is None and adjacency is None:
+                raise ValueError(
+                    "Spectral卷积需要提供预计算的normalized_laplacian或adjacency矩阵。"
+                    "请在图构建阶段预计算拉普拉斯矩阵，避免从edge_index动态构建稠密矩阵。"
+                )
+            out = self.conv(x, adjacency=adjacency, normalized_laplacian=normalized_laplacian)
         else:
             # PyG标准卷积
             if edge_attr is not None and self.conv_type == 'gcn':
@@ -295,6 +297,7 @@ class GraphEncoder(nn.Module):
         out_channels: int,
         conv_type: str = 'gcn',
         heads: int = 1,
+        concat: bool = True,
         dropout: float = 0.0,
         use_batch_norm: bool = True,
         use_residual: bool = True,
@@ -308,7 +311,8 @@ class GraphEncoder(nn.Module):
             hidden_channels: 隐藏层维度列表
             out_channels: 输出特征维度
             conv_type: 卷积类型
-            heads: 注意力头数
+            heads: 注意力头数（GAT使用）
+            concat: 是否拼接注意力头输出（GAT使用）
             dropout: Dropout率
             use_batch_norm: 是否使用批归一化
             use_residual: 是否使用残差连接
@@ -320,6 +324,8 @@ class GraphEncoder(nn.Module):
         self.hidden_channels = hidden_channels
         self.out_channels = out_channels
         self.conv_type = conv_type
+        self.heads = heads
+        self.concat = concat
         self.use_batch_norm = use_batch_norm
         self.use_residual = use_residual
         self.dropout = dropout
@@ -332,7 +338,7 @@ class GraphEncoder(nn.Module):
         current_channels = in_channels
         first_conv = GraphConvolutionLayer(
             current_channels, hidden_channels[0],
-            conv_type=conv_type, heads=heads, dropout=dropout, **kwargs
+            conv_type=conv_type, heads=heads, concat=concat, dropout=dropout, **kwargs
         )
         self.convs.append(first_conv)
         current_channels = first_conv.out_channels
@@ -344,7 +350,7 @@ class GraphEncoder(nn.Module):
         for i in range(1, len(hidden_channels)):
             conv = GraphConvolutionLayer(
                 current_channels, hidden_channels[i],
-                conv_type=conv_type, heads=heads, dropout=dropout, **kwargs
+                conv_type=conv_type, heads=heads, concat=concat, dropout=dropout, **kwargs
             )
             self.convs.append(conv)
             current_channels = conv.out_channels
@@ -352,20 +358,27 @@ class GraphEncoder(nn.Module):
             if use_batch_norm:
                 self.bns.append(nn.BatchNorm1d(current_channels))
         
-        # 输出层
+        # 输出层：继承前序层的 heads 和 concat 参数
+        # 对于 GAT，如果 concat=True 且 heads>1，前序层输出维度是 hidden_channels[-1] * heads
+        # 输出层保持相同的 heads 和 concat 配置
         self.out_conv = GraphConvolutionLayer(
             current_channels, out_channels,
-            conv_type=conv_type, heads=1, dropout=dropout, **kwargs
+            conv_type=conv_type, heads=heads, concat=concat, dropout=dropout, **kwargs
         )
         
-        # 输出层不需要BN（保持一致性，可选项）
-        self.out_bn = nn.BatchNorm1d(out_channels) if use_batch_norm else None
+        # 更新输出维度（考虑 GAT 的 concat 情况）
+        self.out_channels = self.out_conv.out_channels
+        
+        # 输出层 BN
+        self.out_bn = nn.BatchNorm1d(self.out_channels) if use_batch_norm else None
     
     def forward(
         self,
         x: torch.Tensor,
         edge_index: torch.Tensor,
         edge_attr: Optional[torch.Tensor] = None,
+        normalized_laplacian: Optional[torch.Tensor] = None,
+        adjacency: Optional[torch.Tensor] = None,
         return_intermediate: bool = False
     ) -> torch.Tensor:
         """
@@ -373,8 +386,10 @@ class GraphEncoder(nn.Module):
         
         Args:
             x: 节点特征 [N, in_channels]
-            edge_index: 边索引 [2, E]
-            edge_attr: 边属性 [E, ...]（可选）
+            edge_index: 边索引 [2, E]（PyG卷积使用）
+            edge_attr: 边属性 [E, ...]（可选，PyG卷积使用）
+            normalized_laplacian: 预计算的归一化拉普拉斯矩阵 [N, N]（仅spectral卷积）
+            adjacency: 预计算的邻接矩阵 [N, N]（仅spectral卷积）
             return_intermediate: 是否返回中间层特征
         
         Returns:
@@ -387,7 +402,7 @@ class GraphEncoder(nn.Module):
         # 隐藏层
         for i, conv in enumerate(self.convs):
             h_prev = h
-            h = conv(h, edge_index, edge_attr)
+            h = conv(h, edge_index, edge_attr, normalized_laplacian=normalized_laplacian, adjacency=adjacency)
             
             # 残差连接
             if self.use_residual and h.shape == h_prev.shape:
@@ -406,7 +421,7 @@ class GraphEncoder(nn.Module):
                 intermediate.append(h)
         
         # 输出层
-        out = self.out_conv(h, edge_index, edge_attr)
+        out = self.out_conv(h, edge_index, edge_attr, normalized_laplacian=normalized_laplacian, adjacency=adjacency)
         
         if self.use_residual and out.shape == h.shape:
             out = out + h
@@ -425,46 +440,51 @@ class GraphEncoder(nn.Module):
         edge_index: torch.Tensor,
         batch: Optional[torch.Tensor] = None,
         edge_attr: Optional[torch.Tensor] = None,
+        normalized_laplacian: Optional[torch.Tensor] = None,
+        adjacency: Optional[torch.Tensor] = None,
         pooling_type: str = 'mean'
     ) -> torch.Tensor:
         """
         获取整个图的嵌入表示（图级别）
+        单图与批量图输出形状保持一致：[num_graphs, out_channels]
         
         Args:
             x: 节点特征 [N, in_channels]
             edge_index: 边索引 [2, E]
-            batch: 批次索引 [N]，区分不同图
+            batch: 批次索引 [N]，区分不同图（None表示单图）
             edge_attr: 边属性
+            normalized_laplacian: 预计算的归一化拉普拉斯矩阵
+            adjacency: 预计算的邻接矩阵
             pooling_type: 池化类型 ('mean', 'max', 'sum')
         
         Returns:
             graph_embedding: 图级别嵌入 [num_graphs, out_channels]
+            单图时 batch=None，输出形状 [1, out_channels]
+            批量图时 batch 有值，输出形状 [B, out_channels]
         """
         # 获取节点嵌入
-        node_embeddings = self.forward(x, edge_index, edge_attr)
+        node_embeddings = self.forward(x, edge_index, edge_attr, normalized_laplacian, adjacency)
         
         # 图级别池化
         if batch is None:
-            # 单图
-            if pooling_type == 'mean':
-                graph_embedding = torch.mean(node_embeddings, dim=0, keepdim=True)
-            elif pooling_type == 'max':
-                graph_embedding = torch.max(node_embeddings, dim=0, keepdim=True)[0]
-            elif pooling_type == 'sum':
-                graph_embedding = torch.sum(node_embeddings, dim=0, keepdim=True)
-            else:
-                graph_embedding = torch.mean(node_embeddings, dim=0, keepdim=True)
-        else:
-            # 多图批次
-            if pooling_type == 'mean':
-                graph_embedding = global_mean_pool(node_embeddings, batch)
-            elif pooling_type == 'max':
-                graph_embedding = global_max_pool(node_embeddings, batch)
-            elif pooling_type == 'sum':
-                graph_embedding = global_add_pool(node_embeddings, batch)
-            else:
-                graph_embedding = global_mean_pool(node_embeddings, batch)
+            # 单图：显式创建 batch 向量，统一使用 PyG 的 global_pool
+            # 这样单图和批量图的处理逻辑一致
+            num_nodes = node_embeddings.size(0)
+            batch = torch.zeros(num_nodes, dtype=torch.long, device=node_embeddings.device)
         
+        # 统一使用 PyG 的 global_pool 函数
+        if pooling_type == 'mean':
+            graph_embedding = global_mean_pool(node_embeddings, batch)
+        elif pooling_type == 'max':
+            graph_embedding = global_max_pool(node_embeddings, batch)
+        elif pooling_type == 'sum':
+            graph_embedding = global_add_pool(node_embeddings, batch)
+        else:
+            graph_embedding = global_mean_pool(node_embeddings, batch)
+        
+        # 确保输出形状一致：[num_graphs, out_channels]
+        # 单图时 batch 全为0，输出 [1, out_channels]
+        # 批量图时输出 [B, out_channels]
         return graph_embedding
 
 
@@ -511,6 +531,8 @@ class GraphClassifier(nn.Module):
         edge_index: torch.Tensor,
         batch: Optional[torch.Tensor] = None,
         edge_attr: Optional[torch.Tensor] = None,
+        normalized_laplacian: Optional[torch.Tensor] = None,
+        adjacency: Optional[torch.Tensor] = None,
         pooling_type: str = 'mean'
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
@@ -521,6 +543,8 @@ class GraphClassifier(nn.Module):
             edge_index: 边索引 [2, E]
             batch: 批次索引 [N]
             edge_attr: 边属性
+            normalized_laplacian: 预计算的归一化拉普拉斯矩阵
+            adjacency: 预计算的邻接矩阵
             pooling_type: 池化类型
         
         Returns:
@@ -529,7 +553,7 @@ class GraphClassifier(nn.Module):
         """
         # 获取图嵌入
         graph_embedding = self.encoder.get_graph_embedding(
-            x, edge_index, batch, edge_attr, pooling_type
+            x, edge_index, batch, edge_attr, normalized_laplacian, adjacency, pooling_type
         )
         
         # 分类

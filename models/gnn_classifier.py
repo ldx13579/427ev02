@@ -316,6 +316,7 @@ class GNNRemoteSensingClassifier(nn.Module):
         gnn_out_channels: int = 512,
         gnn_conv_type: str = 'gcn',
         gnn_heads: int = 1,
+        gnn_concat: bool = True,
         gnn_dropout: float = 0.1,
         use_batch_norm: bool = True,
         use_residual: bool = True,
@@ -340,6 +341,7 @@ class GNNRemoteSensingClassifier(nn.Module):
             gnn_out_channels: GNN输出维度
             gnn_conv_type: GNN卷积类型
             gnn_heads: 注意力头数
+            gnn_concat: 是否拼接注意力头输出（GAT使用）
             gnn_dropout: GNN Dropout率
             use_batch_norm: 是否使用批归一化
             use_residual: 是否使用残差连接
@@ -354,6 +356,7 @@ class GNNRemoteSensingClassifier(nn.Module):
         self.num_channels = num_channels
         self.n_segments = n_segments
         self.use_cnn_features = use_cnn_features
+        self.gnn_conv_type = gnn_conv_type
         
         # 图像到图转换器
         self.image_to_graph = ImageToGraphConverter(
@@ -383,6 +386,7 @@ class GNNRemoteSensingClassifier(nn.Module):
             out_channels=gnn_out_channels,
             conv_type=gnn_conv_type,
             heads=gnn_heads,
+            concat=gnn_concat,
             dropout=gnn_dropout,
             use_batch_norm=use_batch_norm,
             use_residual=use_residual
